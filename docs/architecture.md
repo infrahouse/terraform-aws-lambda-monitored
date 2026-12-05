@@ -50,17 +50,37 @@ so wiping `.terraform` and rebuilding doesn't cause a spurious re-upload.
 
 ### Build
 
-`scripts/package.sh` runs via `null_resource.lambda_package` with these flags:
+`scripts/package.sh` runs via `null_resource.lambda_package` and installs `requirements.txt` with these flags:
 
 ```bash
-pip install \
+python3.12 -m pip install \
   --only-binary=:all: \
   --platform manylinux_2_28_${ARCH} \
   --platform manylinux_2_17_${ARCH} \
   --platform manylinux2014_${ARCH} \
+  --implementation cp \
+  --python-version 3.12 \
   --target ./.build/${function_name}/ \
   -r requirements.txt
 ```
+
+pip evaluates environment markers (`typing-extensions; python_version < "3.13"`) against the Python it runs
+under; `--python-version` only selects wheels and checks `Requires-Python`. So the script runs pip under the
+function's Python: `python3` when that is the right version, otherwise `python3.12` (for `python3.12`) from
+`PATH`. When the host has neither, it uses uv, which evaluates markers for the version and platform it is given:
+
+```bash
+uv pip install \
+  --no-python-downloads --python cpython \
+  --only-binary :all: \
+  --python-platform ${ARCH}-manylinux_2_28 \
+  --python-version 3.12 \
+  --target ./.build/${function_name}/ \
+  -r requirements.txt
+```
+
+`${ARCH}-manylinux_2_28` accepts `manylinux_2_28` and every older floor, the same ladder pip gets. With none of
+the three, the build fails rather than ship a package with dependencies missing (issue #43).
 
 The `--only-binary=:all:` flag forces pip to reject source distributions so you can't accidentally
 ship a package that only builds on your Mac. The target platform matches the Lambda runtime, not
