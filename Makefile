@@ -44,7 +44,7 @@ install-hooks:  ## Install repo hooks
 	@chmod +x .git/hooks/pre-commit
 
 .PHONY: test
-test: test-simple test-deps test-monitoring test-memory test-sns test-vpc test-log-group ## Run all tests (use TEST_SELECTOR to filter, KEEP_AFTER=1 to preserve resources)
+test: test-simple test-deps test-target-python test-monitoring test-memory test-sns test-vpc test-log-group ## Run all tests (use TEST_SELECTOR to filter, KEEP_AFTER=1 to preserve resources)
 	@echo "All tests are done"
 
 .PHONY: test-simple
@@ -54,6 +54,10 @@ test-simple:  ## Run simple Lambda tests (use TEST_SELECTOR to filter)
 .PHONY: test-deps
 test-deps:  ## Run dependency packaging tests (use TEST_SELECTOR to filter)
 	$(call run_pytest,TestLambdaWithDependencies,tests/test_module.py)
+
+.PHONY: test-target-python
+test-target-python:  ## Run packaging tests for the target Python, issue #43 (use TEST_SELECTOR to filter)
+	$(call run_pytest,TestTargetPython,tests/test_target_python.py)
 
 .PHONY: test-manylinux
 test-manylinux:  ## Run manylinux_2_28 wheel packaging tests (issue #29)
