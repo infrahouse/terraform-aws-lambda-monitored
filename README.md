@@ -70,24 +70,35 @@ Full documentation is published to GitHub Pages:
 
 ## Prerequisites
 
-The module's packaging script requires the following tools to be installed on the system where Terraform runs:
+The module packages and uploads the function with scripts that run on the host that runs `terraform apply`
+(a laptop, a CI runner). That host needs:
 
-- **Python 3** - For installing dependencies
-  - Ubuntu/Debian: `sudo apt-get install python3 python3-pip`
-  - macOS: `brew install python3`
-  - Amazon Linux: `sudo yum install python3 python3-pip`
+- **bash** and **zip**, to build the package.
+- **The AWS CLI** and **jq**, to wait until the uploaded package is visible in S3.
+  - Ubuntu/Debian: `sudo apt-get install zip jq awscli`
+  - macOS: `brew install jq awscli`
+  - Amazon Linux: `sudo yum install zip jq awscli`
+- **When the function has a `requirements.txt`**, one of these, tried in this order:
+  1. `python3` with pip, when `python3` is the version of `python_version`: Python 3.12 for `python3.12`.
+  2. `python3.12` (for `python3.12`; `python3.13` for `python3.13`) with pip on `PATH`, for example from
+     `actions/setup-python`, deadsnakes, or `brew install python@3.12`.
+  3. [uv](https://docs.astral.sh/uv/) 0.6 or newer on `PATH`: `pip install uv`, `brew install uv`, or the
+     [standalone installer](https://docs.astral.sh/uv/getting-started/installation/). uv also needs a CPython
+     interpreter of any version on the host; it never downloads one during `terraform apply`. It reads its own
+     settings (`UV_INDEX_URL`, `uv.toml`), not pip's (`PIP_INDEX_URL`, `pip.conf`).
 
-- **pip3** - For managing Python packages
-  - Ubuntu/Debian: `sudo apt-get install python3-pip`
-  - macOS: `python3 -m ensurepip`
-  - Amazon Linux: `sudo yum install python3-pip`
+  pip decides which dependencies to install by evaluating environment markers, such as
+  `typing-extensions; python_version < "3.13"`, against the Python it runs under, so it has to run under the
+  function's Python version. Packaged by pip on Python 3.13, a `python3.12` function would miss `typing-extensions`
+  and fail at import ([#43](https://github.com/infrahouse/terraform-aws-lambda-monitored/issues/43)). uv evaluates
+  markers for the Python version and platform it is given, whatever Python it runs with.
 
-- **jq** - For parsing JSON responses
-  - Ubuntu/Debian: `sudo apt-get install jq`
-  - macOS: `brew install jq`
-  - Amazon Linux: `sudo yum install jq`
+  A function without `requirements.txt` needs none of these.
 
-The packaging and deployment scripts will check for these dependencies and provide installation instructions if any are missing.
+When a tool is missing, `terraform apply` fails in the provisioner that needs it, before the function is updated.
+When the host can't install the dependencies for `python_version`, the packaging step fails with a message that
+lists the `python3`, `python3.12` and uv it found and what to install. It doesn't build a package with
+dependencies missing.
 
 ## Usage
 

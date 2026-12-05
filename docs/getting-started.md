@@ -10,15 +10,32 @@ The module's packaging script runs on the machine where `terraform apply` execut
 
 | Tool | Purpose | Install |
 |------|---------|---------|
-| `python3` | Build virtualenv, install deps | `brew install python3` / `apt install python3` |
-| `pip3` | Install Python dependencies | `python3 -m ensurepip` |
+| `bash`, `zip` | Build the package | `apt install zip` (macOS ships both) |
+| Python of `python_version` with pip, or `uv` 0.6+ | Install `requirements.txt` for the function's Python | see below |
 | `jq` | Parse AWS CLI JSON output | `brew install jq` / `apt install jq` |
 | `terraform` | `>= 1.9, < 2.0` | <https://developer.hashicorp.com/terraform/install> |
 | `aws` CLI | Used by the S3 upload wait loop | <https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html> |
 
 Linux/macOS only — `infrahouse-core` doesn't support Windows.
 
-The packaging script fails fast with an install hint if any of these are missing.
+#### Installing dependencies for the function's Python
+
+When the function has a `requirements.txt`, `scripts/package.sh` installs it with the first of these the host has:
+
+1. `python3 -m pip`, when `python3` is the version of `python_version` (Python 3.12 for `python3.12`).
+2. `python3.12 -m pip` (the version of `python_version`), when that interpreter is on `PATH` with pip.
+3. `uv pip install`, when [uv](https://docs.astral.sh/uv/) 0.6 or newer is on `PATH`.
+
+pip evaluates environment markers, such as `typing-extensions; python_version < "3.13"`, against the Python it
+runs under, so it must run under the function's version: pip on Python 3.13 leaves `typing-extensions` out of a
+`python3.12` package, and the function fails at import (issue #43). uv evaluates markers for the version and
+platform it is given. On a CI runner, either set up the function's Python (`actions/setup-python` with
+`python-version: "3.12"`) or `pip install uv`. uv reads its own settings (`UV_INDEX_URL`, `uv.toml`), not pip's.
+
+If the host has none of them, the apply fails at `null_resource.lambda_package` with a message that lists what
+it found and what to install. A function without `requirements.txt` needs none of them.
+
+The scripts stop with an error naming any other tool that is missing.
 
 ### AWS permissions
 

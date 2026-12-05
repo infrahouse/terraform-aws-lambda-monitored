@@ -21,10 +21,16 @@ All day-to-day tasks go through the Makefile (`make help` lists targets):
 - `make bootstrap` — install Python deps from `tests/requirements.txt` (pip/setuptools pinned)
 - `make lint` — `yamllint .github/workflows` + `terraform fmt -check -recursive`
 - `make format` — `terraform fmt -recursive` + `black tests/`
-- `make test` — runs the full integration suite (`test-simple`, `test-deps`, `test-monitoring`, `test-memory`,
-  `test-sns`, `test-vpc`, `test-log-group`)
+- `make test` — runs the full integration suite (`test-simple`, `test-deps`, `test-target-python`,
+  `test-monitoring`, `test-memory`, `test-sns`, `test-vpc`, `test-log-group`)
 - `make test-<suite>` — run one suite (e.g. `make test-simple`); suites map to `Test*` classes in `tests/test_module.py`
-  (`TestErrorMonitoring` lives in `tests/test_error_monitoring.py`, `TestLogGroup` in `tests/test_log_group.py`)
+  (`TestErrorMonitoring` lives in `tests/test_error_monitoring.py`, `TestLogGroup` in `tests/test_log_group.py`,
+  `TestTargetPython` in `tests/test_target_python.py`)
+- `make test-target-python` — issue #43: builds a `python3.12` package of PyGithub 2.11.0 under a newer `python3`,
+  steering what `package.sh` finds with wrapper scripts first on `PATH` (`HostTools`). Most of it runs
+  `scripts/package.sh` directly (PyPI, no AWS); one test deploys and invokes. Needs a Python >= 3.13 (the pytest
+  interpreter or one on `PATH`) and `uv` on `PATH` (`tests/requirements.txt`), which also makes the Python 3.12
+  virtualenvs the tests use
 - `make test-terraform-floor` — `TestTerraformFloor` in `tests/test_terraform_floor.py`: downloads the Terraform
   release named by the `>=` bound of `required_version` in `terraform.tf` and runs `terraform init -backend=false` +
   `terraform validate` on a copy of the module (issue #36). Needs no AWS; CI runs it after `make lint`, before
@@ -106,7 +112,14 @@ The root module is flat (not split into submodules). Files are grouped by concer
   Lambda-compatible wheel per package — packages shipping only `manylinux_2_17`/`manylinux2014` (e.g. `cffi`,
   issue #31) still resolve while `manylinux_2_28`-only packages (e.g. `pyarrow>=21`, issue #29) get their newer
   wheel. An explicit `--platform` matches only that tag's set (no auto-fallback to lower floors), which is why
-  the whole ladder is passed. Requires `python3`, `pip3`, and `jq` on the host running `terraform apply`.
+  the whole ladder is passed.
+- **pip runs under the function's Python, or uv runs instead** (issue #43): pip evaluates environment markers
+  (`typing-extensions; python_version < "3.13"`) against the interpreter it runs under, whatever `--python-version`
+  says. `package.sh` uses `python3 -m pip` when `python3` is the target version (the pre-#43 command, unchanged),
+  else `python${PY_VER} -m pip` from `PATH`, else `uv pip install --python-version … --python-platform
+  ${ARCH}-manylinux_2_28 --python cpython --no-python-downloads` (uv >= 0.6), else fails with what it found. It
+  probes each tool by running it, not with `command -v`, which is what lets tests hide one with a failing wrapper.
+  Host needs: `bash`, `zip`, `jq`, the AWS CLI, and (only with requirements) one of those installers.
 - `package_hash` is md5 of: source-files hash + requirements hash + architecture + python version + function name +
   `module_version`. Changing any of these causes a repackage and a new S3 object key.
 

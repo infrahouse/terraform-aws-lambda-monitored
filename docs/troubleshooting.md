@@ -4,12 +4,33 @@ Symptoms and fixes for the things that actually go wrong in practice.
 
 ## Packaging
 
-### `pip: command not found` or `jq: command not found` during apply
+### `jq: command not found` or `zip: command not found` during apply
 
-The packaging script runs on whichever machine invokes `terraform apply` — a CI runner, a laptop, a bastion.
-It needs `python3`, `pip3`, and `jq` on that host. See [Getting Started → Prerequisites](getting-started.md#host-tools).
+The packaging and upload scripts run on whichever machine invokes `terraform apply` — a CI runner, a laptop, a
+bastion. See [Getting Started → Prerequisites](getting-started.md#host-tools) for what that host needs.
 
-The script fails fast with the exact install command for your OS, so the error message tells you what to run.
+### `Cannot install the dependencies for the python3.12 runtime on this host`
+
+The function has a `requirements.txt`, and the host has no way to install it for the function's Python: no
+`python3` or `python3.12` that is Python 3.12 with pip, and no uv 0.6 or newer. The message lists what it found:
+
+```
+  - python3: Python 3.13 with pip
+  - python3.12: not found
+  - uv: not found (needs 0.6 or newer)
+```
+
+Install one of them on that host — `pip install uv` is usually the quickest — or run `terraform apply` under the
+function's Python (`actions/setup-python` with `python-version: "3.12"`). See
+[Installing dependencies for the function's Python](getting-started.md#installing-dependencies-for-the-functions-python).
+
+### `Runtime.ImportModuleError: No module named 'typing_extensions'`, or another dependency's dependency
+
+Before the module's fix for issue #43, `package.sh` ran pip under whatever `python3` the host had. pip evaluates
+environment markers against that Python, so a dependency whose marker excludes it was left out of the package:
+PyGithub 2.11.0 requires `typing-extensions; python_version < "3.13"`, and a `python3.12` function packaged on
+Python 3.13 failed with `No module named 'typing_extensions'`. Upgrade the module: the new version repackages
+every function on its next apply, for the function's Python.
 
 ### `No matching distribution found` / `Could not find a version that satisfies the requirement`
 
