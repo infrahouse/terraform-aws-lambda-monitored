@@ -1,0 +1,3 @@
+# PyGithub 2.11.0 requires 'typing-extensions>=4.5.0; python_version < "3.13"' and imports it on
+# Python 3.12, so pip on 3.13 or newer leaves it out of a python3.12 package (issue #43).
+PyGithub==2.11.0
