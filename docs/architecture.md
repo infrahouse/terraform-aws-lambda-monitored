@@ -65,22 +65,11 @@ python3.12 -m pip install \
 ```
 
 pip evaluates environment markers (`typing-extensions; python_version < "3.13"`) against the Python it runs
-under; `--python-version` only selects wheels and checks `Requires-Python`. So the script runs pip under the
-function's Python: `python3` when that is the right version, otherwise `python3.12` (for `python3.12`) from
-`PATH`. When the host has neither, it uses uv, which evaluates markers for the version and platform it is given:
-
-```bash
-uv pip install \
-  --no-python-downloads --python cpython \
-  --only-binary :all: \
-  --python-platform ${ARCH}-manylinux_2_28 \
-  --python-version 3.12 \
-  --target ./.build/${function_name}/ \
-  -r requirements.txt
-```
-
-`${ARCH}-manylinux_2_28` accepts `manylinux_2_28` and every older floor, the same ladder pip gets. With none of
-the three, the build fails rather than ship a package with dependencies missing (issue #43).
+under; `--python-version` and `--implementation` only select wheels and check `Requires-Python`. So the script
+runs pip under the Python the function runs on, a standard (GIL-enabled) CPython of `python_version`:
+`python3` when that is it, otherwise `python3.12` (for `python3.12`) from `PATH`. That interpreter also gives
+`python_full_version` markers a real patch version. With neither, the build fails rather than ship a package
+with dependencies missing (issue #43).
 
 The `--only-binary=:all:` flag forces pip to reject source distributions so you can't accidentally
 ship a package that only builds on your Mac. The target platform matches the Lambda runtime, not
