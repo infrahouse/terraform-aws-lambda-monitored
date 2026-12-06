@@ -13,12 +13,13 @@
 #   python_version    - Python version (e.g., python3.12)
 #
 # Dependencies are resolved for python_version, not for the Python that runs this script (issue #43).
-# pip evaluates environment markers, such as 'typing-extensions; python_version < "3.13"', against the
-# interpreter it runs under; --python-version doesn't change that. So the script installs with, in order:
-#   1. python3 -m pip, when python3 is the target version: the same command as before #43;
-#   2. python<version> -m pip, when that interpreter is on PATH;
-#   3. uv pip install, which evaluates markers for the target version and platform it is given.
-# When the host has none of them, the build fails: a package with dependencies missing deploys fine
+# pip evaluates environment markers, such as 'typing-extensions; python_version < "3.13"' or
+# 'implementation_name == "cpython"', against the interpreter it runs under; --python-version and
+# --implementation select wheels and don't change that. So pip runs under the Python the Lambda runtime
+# has: a standard (GIL-enabled) CPython of the target version. The script uses, in order:
+#   1. python3 -m pip, when python3 is that Python: the same command as before #43;
+#   2. python<version> -m pip, when that interpreter on PATH is.
+# When the host has neither, the build fails: a package with dependencies missing deploys fine
 # and then fails at import on every invocation.
 #
 
@@ -35,12 +36,13 @@ PYTHON_VERSION="${6:-python3.12}"
 # Extract Python version number (e.g., python3.12 -> 3.12)
 PY_VER="${PYTHON_VERSION#python}"
 
-# The oldest uv that installs with --target outside a virtualenv is a 0.5 release; 0.6.0 is the oldest tested.
-UV_MIN_VERSION="0.6"
-
-# Print the major.minor version of a Python interpreter, or nothing when it doesn't run.
-python_minor_version() {
-    "$1" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true
+# Print "<major.minor> <implementation>" for an interpreter: "3.12 cpython", "3.13 cpython-freethreaded",
+# "3.12 pypy", ..., or nothing when it doesn't run.
+python_build() {
+    "$1" -c 'import sys, sysconfig
+free_threaded = "-freethreaded" if sysconfig.get_config_var("Py_GIL_DISABLED") else ""
+print("%d.%d %s%s" % (sys.version_info[0], sys.version_info[1], sys.implementation.name, free_threaded))' \
+        2>/dev/null || true
 }
 
 # Succeed when the interpreter has pip.
@@ -48,77 +50,64 @@ has_pip() {
     "$1" -m pip --version >/dev/null 2>&1
 }
 
-# Succeed when the interpreter runs, is Python ${PY_VER}, and has pip.
+# Succeed when the interpreter runs, is a standard (GIL-enabled) CPython ${PY_VER}, and has pip.
 is_target_python_with_pip() {
     local python="$1"
 
-    [[ "$(python_minor_version "${python}")" == "${PY_VER}" ]] && has_pip "${python}"
+    [[ "$(python_build "${python}")" == "${PY_VER} cpython" ]] && has_pip "${python}"
 }
 
-# Print what the interpreter is, for the error message: "Python 3.14 with pip", "not found", ...
+# Print what the interpreter is, for the error message: "CPython 3.14 with pip", "PyPy 3.12 with pip",
+# "free-threaded CPython 3.13 without pip", "not found", ...
 describe_python() {
     local python="$1"
-    local version
+    local build
+    local kind
 
-    version="$(python_minor_version "${python}")"
-    if [[ -z "${version}" ]]; then
+    build="$(python_build "${python}")"
+    if [[ -z "${build}" ]]; then
         echo "not found"
-    elif has_pip "${python}"; then
-        echo "Python ${version} with pip"
+        return
+    fi
+    case "${build#* }" in
+        cpython) kind="CPython" ;;
+        cpython-freethreaded) kind="free-threaded CPython" ;;
+        pypy) kind="PyPy" ;;
+        *) kind="${build#* }" ;;
+    esac
+    if has_pip "${python}"; then
+        echo "${kind} ${build%% *} with pip"
     else
-        echo "Python ${version} without pip"
+        echo "${kind} ${build%% *} without pip"
     fi
 }
 
-# Print the version of uv on PATH, or nothing when it doesn't run.
-uv_version() {
-    { uv --version 2>/dev/null || true; } | awk 'NR == 1 { print $2 }'
-}
-
-# Succeed when the uv version is at least UV_MIN_VERSION.
-is_usable_uv_version() {
-    local version="$1"
-    local min_major="${UV_MIN_VERSION%%.*}"
-    local min_minor="${UV_MIN_VERSION#*.}"
-
-    [[ "${version}" =~ ^([0-9]+)\.([0-9]+) ]] || return 1
-    (( BASH_REMATCH[1] > min_major || (BASH_REMATCH[1] == min_major && BASH_REMATCH[2] >= min_minor) ))
-}
-
-# Set INSTALLER to "pip" (with PIP_PYTHON) or "uv", or fail with what the host needs.
-select_installer() {
+# Set PIP_PYTHON to the interpreter to run pip under, or fail with what the host needs.
+select_pip_python() {
     local candidate
-    local found_uv
 
     for candidate in python3 "python${PY_VER}"; do
         if is_target_python_with_pip "${candidate}"; then
-            INSTALLER="pip"
             PIP_PYTHON="${candidate}"
             return
         fi
     done
 
-    found_uv="$(uv_version)"
-    if is_usable_uv_version "${found_uv}"; then
-        INSTALLER="uv"
-        return
-    fi
-
     cat >&2 <<EOF
 ERROR: Cannot install the dependencies for the ${PYTHON_VERSION} runtime on this host.
 
 pip decides which dependencies to install by evaluating environment markers, such as
-'typing-extensions; python_version < "3.13"', against the Python it runs under. A package built by
-pip under another Python version can miss dependencies that ${PYTHON_VERSION} needs, so this script
-installs with pip under Python ${PY_VER}, or with uv, which evaluates markers for the target. Found:
+'typing-extensions; python_version < "3.13"', against the Python it runs under. So this script runs
+pip under the Python the runtime has: a standard (GIL-enabled) CPython ${PY_VER} with pip, as python3
+or python${PY_VER} on PATH. Found:
   - python3: $(describe_python python3)
   - python${PY_VER}: $(describe_python "python${PY_VER}")
-  - uv: ${found_uv:-not found} (needs ${UV_MIN_VERSION} or newer)
 
-Install one of these on the host that runs terraform apply:
-  - uv ${UV_MIN_VERSION} or newer: pip install uv, or https://docs.astral.sh/uv/getting-started/installation/
-  - Python ${PY_VER} with pip, so that 'python${PY_VER} -m pip --version' works, for example
-    actions/setup-python with python-version '${PY_VER}', or brew install python@${PY_VER}
+Install CPython ${PY_VER} with pip on the host that runs terraform apply, so that
+'python${PY_VER} -m pip --version' works. For example:
+  - uv python install ${PY_VER}, with uv 0.8 or newer: it puts python${PY_VER} in ~/.local/bin
+  - actions/setup-python with python-version '${PY_VER}'
+  - brew install python@${PY_VER}
 EOF
     exit 1
 }
@@ -152,17 +141,12 @@ esac
 # here (glibc >= 2.17) runs on the Amazon Linux 2023 runtime (glibc 2.34).
 # manylinux2014_* is the legacy alias for manylinux_2_17_*; listing both is
 # harmless and explicit.
-#
-# UV_PLATFORM is the same ladder for uv: its <arch>-manylinux_2_28 platform
-# accepts manylinux_2_28 and every older manylinux floor.
 case "${ARCH}" in
     aarch64)
         PLATFORMS=(manylinux_2_28_aarch64 manylinux_2_17_aarch64 manylinux2014_aarch64)
-        UV_PLATFORM="aarch64-manylinux_2_28"
         ;;
     x86_64)
         PLATFORMS=(manylinux_2_28_x86_64 manylinux_2_17_x86_64 manylinux2014_x86_64)
-        UV_PLATFORM="x86_64-manylinux_2_28"
         ;;
     *)
         echo "Error: Could not map architecture to manylinux platform: ${ARCH}" >&2
@@ -178,9 +162,9 @@ echo "  Zip: ${ZIP_OUTPUT}"
 echo "  Architecture: ${ARCH} (${PLATFORMS[*]})"
 echo "  Python: ${PYTHON_VERSION} (${PY_VER})"
 
-# Choose the installer before touching the build directory, so a host that can't build fails first.
+# Choose the Python to run pip under before touching the build directory, so a host that can't build fails first.
 if [[ "${REQUIREMENTS_FILE}" != "none" ]] && [[ -f "${REQUIREMENTS_FILE}" ]]; then
-    select_installer
+    select_pip_python
 fi
 
 # Get absolute paths for comparison (before creating build dir)
@@ -209,40 +193,24 @@ fi
 if [[ "${REQUIREMENTS_FILE}" != "none" ]] && [[ -f "${REQUIREMENTS_FILE}" ]]; then
     echo "Installing dependencies from ${REQUIREMENTS_FILE}..."
 
-    if [[ "${INSTALLER}" == "pip" ]]; then
-        # Expand the platform ladder into repeated --platform flags. pip picks the
-        # first matching wheel per package, so listing 2_28 before 2_17 prefers the
-        # newer floor where available and falls back where it isn't.
-        platform_args=()
-        for p in "${PLATFORMS[@]}"; do
-            platform_args+=(--platform "$p")
-        done
+    # Expand the platform ladder into repeated --platform flags. pip picks the
+    # first matching wheel per package, so listing 2_28 before 2_17 prefers the
+    # newer floor where available and falls back where it isn't.
+    platform_args=()
+    for p in "${PLATFORMS[@]}"; do
+        platform_args+=(--platform "$p")
+    done
 
-        # Install dependencies with platform-specific wheels
-        echo "Installing with ${PIP_PYTHON} -m pip (Python ${PY_VER})"
-        "${PIP_PYTHON}" -m pip install \
-            --only-binary=:all: \
-            "${platform_args[@]}" \
-            --implementation cp \
-            --python-version "${PY_VER}" \
-            --target "${BUILD_DIR}" \
-            --upgrade \
-            -r "${REQUIREMENTS_FILE}"
-    else
-        # uv evaluates markers for --python-version and --python-platform instead of the interpreter it
-        # runs with. --python cpython has it use a CPython interpreter, as --implementation cp does for pip.
-        # --no-python-downloads: uv needs an interpreter, and terraform apply mustn't download one.
-        echo "Installing with uv pip install (Python ${PY_VER}, ${UV_PLATFORM})"
-        uv pip install \
-            --no-python-downloads \
-            --python cpython \
-            --only-binary :all: \
-            --python-platform "${UV_PLATFORM}" \
-            --python-version "${PY_VER}" \
-            --target "${BUILD_DIR}" \
-            --upgrade \
-            -r "${REQUIREMENTS_FILE}"
-    fi
+    # Install dependencies with platform-specific wheels
+    echo "Installing with ${PIP_PYTHON} -m pip (CPython ${PY_VER})"
+    "${PIP_PYTHON}" -m pip install \
+        --only-binary=:all: \
+        "${platform_args[@]}" \
+        --implementation cp \
+        --python-version "${PY_VER}" \
+        --target "${BUILD_DIR}" \
+        --upgrade \
+        -r "${REQUIREMENTS_FILE}"
 
     echo "Dependencies installed successfully"
 else
