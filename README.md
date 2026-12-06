@@ -104,7 +104,7 @@ When the host has no CPython of `python_version` with pip, the packaging step fa
 ```hcl
 module "lambda" {
   source  = "registry.infrahouse.com/infrahouse/lambda-monitored/aws"
-  version = "2.2.1"
+  version = "2.2.2"
 
   function_name     = "my-lambda-function"
   lambda_source_dir = "${path.module}/lambda"
@@ -181,7 +181,7 @@ The module uses an intelligent packaging system that automatically handles Pytho
 ```hcl
 module "lambda" {
   source  = "registry.infrahouse.com/infrahouse/lambda-monitored/aws"
-  version = "2.2.1"
+  version = "2.2.2"
 
   function_name      = "my-function"
   lambda_source_dir  = "${path.module}/lambda"
@@ -245,7 +245,7 @@ Lambda functions can be attached to a VPC to access resources in private subnets
 ```hcl
 module "lambda" {
   source  = "registry.infrahouse.com/infrahouse/lambda-monitored/aws"
-  version = "2.2.1"
+  version = "2.2.2"
 
   function_name     = "my-vpc-function"
   lambda_source_dir = "${path.module}/lambda"
@@ -298,7 +298,7 @@ which ships an extension layer with the function and publishes CloudWatch metric
 ```hcl
 module "lambda" {
   source  = "registry.infrahouse.com/infrahouse/lambda-monitored/aws"
-  version = "2.2.1"
+  version = "2.2.2"
 
   function_name     = "my-lambda-function"
   lambda_source_dir = "${path.module}/lambda"
@@ -350,7 +350,7 @@ role names to 64 characters, so the prefix can be at most 38 characters.
   ```hcl
   module "scaler" {
     source  = "registry.infrahouse.com/infrahouse/lambda-monitored/aws"
-    version = "2.2.1"
+    version = "2.2.2"
 
     function_name    = "scaler"
     role_name_prefix = "actions-runner-lambda-pool1-scaler-"

@@ -1,6 +1,6 @@
 locals {
   module         = "infrahouse/lambda-monitored/aws"
-  module_version = "2.2.1"
+  module_version = "2.2.2"
 
   default_module_tags = {
     created_by_module = local.module
