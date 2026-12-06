@@ -4,14 +4,18 @@ Tests for issue #43: dependencies are installed for the function's Python, not t
 pip evaluates environment markers against the Python it runs under, and ``--python-version`` doesn't
 change that. PyGithub 2.11.0 requires ``typing-extensions>=4.5.0; python_version < "3.13"``, so pip
 on Python 3.13 or newer left typing-extensions out of a python3.12 package, and the function failed
-at import with ``No module named 'typing_extensions'``.
+at import with ``No module named 'typing_extensions'``. package.sh now runs pip under a standard
+(GIL-enabled) CPython of the target version, found as ``python3`` or ``python<version>``, or fails.
 
 Each test puts a directory of wrapper scripts first on ``PATH`` to choose what ``scripts/package.sh``
-finds: ``python3`` is Python 3.12 or a newer Python, and ``python3.12`` and ``uv`` are either real or
-hidden. The ``TestTargetPython`` script tests run ``package.sh`` directly: they need PyPI but no AWS.
-The deploy test builds through ``terraform apply`` and invokes the function on the python3.12 runtime.
+finds: ``python3`` and ``python<version>`` are interpreters the test chooses, or hidden. uv makes the
+interpreters, as virtualenvs. The script tests run ``package.sh`` directly and need no AWS; the PyGithub
+ones need PyPI, the others install wheels the test makes. The deploy test builds through
+``terraform apply`` and invokes the function on the python3.12 runtime.
 """
 
+import base64
+import hashlib
 import json
 import os
 import shlex
@@ -30,26 +34,20 @@ from tests.conftest import LOG, create_terraform_config
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACKAGE_SCRIPT = REPO_ROOT / "scripts" / "package.sh"
 
-# The runtime the tests package for. PyGithub's marker includes typing-extensions on it.
+# The runtime most tests package for. PyGithub's marker includes typing-extensions on it.
 TARGET_RUNTIME = "python3.12"
 TARGET_VERSION = (3, 12)
 
 # How long one package.sh run may take: it downloads wheels from PyPI.
 PACKAGE_TIMEOUT_SECONDS = 600
 
-# A build each tool can make, by the tools on PATH: python3, python3.12 and uv. Each value is
-# "target" (Python 3.12 with pip), "newer" (a Python newer than 3.12), "real" (uv) or None (hidden).
-ROUTES = {
-    "python3": {"python3": "target", "python3.12": None, "uv": None},
-    "python3.12": {"python3": "newer", "python3.12": "target", "uv": None},
-    "uv": {"python3": "newer", "python3.12": None, "uv": "real"},
-}
-
-# The line package.sh prints for each route.
-ROUTE_LOG_LINES = {
-    "python3": "Installing with python3 -m pip (Python 3.12)",
-    "python3.12": "Installing with python3.12 -m pip (Python 3.12)",
-    "uv": "Installing with uv pip install (Python 3.12, ",
+# Interpreters the tests make, by the name the tests use: uv's Python request and whether it has pip.
+VIRTUALENVS = {
+    "cpython3.12": ("cpython@3.12", True),
+    "cpython3.12-without-pip": ("cpython@3.12", False),
+    "cpython3.13": ("cpython@3.13", True),
+    "cpython3.13t": ("cpython3.13t", True),
+    "pypy3.12": ("pypy@3.12", True),
 }
 
 
@@ -71,23 +69,24 @@ class Interpreter:
         return self._executable
 
     @property
+    def full_version(self) -> str:
+        """
+        The interpreter's version, as the ``python_full_version`` marker sees it.
+
+        :raise subprocess.CalledProcessError: If the interpreter doesn't run
+        """
+        return self._run("import platform; print(platform.python_version())")
+
+    @property
     def version(self) -> Tuple[int, int]:
         """
         The interpreter's major and minor version.
 
         :raise subprocess.CalledProcessError: If the interpreter doesn't run
         """
-        output = subprocess.run(
-            [
-                self._executable,
-                "-c",
-                "import sys; print('%d.%d' % sys.version_info[:2])",
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-        major, minor = output.strip().split(".")
+        major, minor = self._run(
+            "import sys; print('%d.%d' % sys.version_info[:2])"
+        ).split(".")
         return int(major), int(minor)
 
     # --- Public methods ---
@@ -118,22 +117,57 @@ class Interpreter:
             f"and this host has none: tried {sys.executable} and {', '.join(names)} on PATH."
         )
 
-    @classmethod
-    def virtualenv(cls, uv: str, directory: Path, with_pip: bool) -> "Interpreter":
-        """
-        Create a Python 3.12 virtualenv with uv, which downloads CPython 3.12 if the host has none.
+    # --- Private methods ---
 
-        :param str uv: Path to uv
-        :param Path directory: Directory for the virtualenv; must not exist
-        :param bool with_pip: Whether to install pip into it
+    def _run(self, code: str) -> str:
+        """
+        Run Python code with the interpreter.
+
+        :param str code: Code to run
+        :return: What the code printed, stripped
+        :rtype: str
+        :raise subprocess.CalledProcessError: If the interpreter doesn't run
+        """
+        return subprocess.run(
+            [self._executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+
+class Virtualenvs:
+    """
+    Virtualenvs made with uv, which downloads the Python one needs when the host doesn't have it.
+
+    :param str uv: Path to uv
+    :param Path directory: Directory for the virtualenvs
+    """
+
+    def __init__(self, uv: str, directory: Path):
+        self._uv = uv
+        self._directory = directory
+        self._interpreters: Dict[str, Interpreter] = {}
+
+    # --- Public methods ---
+
+    def get(self, name: str) -> Interpreter:
+        """
+        The interpreter of a ``VIRTUALENVS`` entry, making its virtualenv the first time.
+
+        :param str name: Key of ``VIRTUALENVS``
         :return: The virtualenv's interpreter
         :rtype: Interpreter
         """
-        command = [uv, "venv", "--python", "3.12", str(directory)]
-        if with_pip:
-            command.insert(2, "--seed")
-        subprocess.run(command, check=True)
-        return cls(str(directory / "bin" / "python"))
+        if name not in self._interpreters:
+            request, with_pip = VIRTUALENVS[name]
+            directory = self._directory / name
+            command = [self._uv, "venv", "--python", request, str(directory)]
+            if with_pip:
+                command.insert(2, "--seed")
+            subprocess.run(command, check=True)
+            self._interpreters[name] = Interpreter(str(directory / "bin" / "python"))
+        return self._interpreters[name]
 
 
 class HostTools:
@@ -162,33 +196,23 @@ class HostTools:
 
         :param str name: Command to hide
         """
-        self.script(name, f'echo "{name}: hidden by the test" >&2\nexit 127')
+        self._script(name, f'echo "{name}: hidden by the test" >&2\nexit 127')
 
-    def provide(self, name: str, executable: str) -> None:
+    def provide(self, name: str, executable: Optional[str]) -> None:
         """
-        Make ``name`` run ``executable``.
+        Make ``name`` run ``executable``, or hide it when ``executable`` is None.
 
         :param str name: Command package.sh runs
-        :param str executable: Program that runs instead
+        :param str executable: Program that runs instead, or None
         """
-        self.script(name, f'exec {shlex.quote(executable)} "$@"')
+        if executable is None:
+            self.hide(name)
+        else:
+            self._script(name, f'exec {shlex.quote(executable)} "$@"')
 
-    def provide_route(
-        self, route: Dict[str, Optional[str]], executables: Dict[str, str]
-    ) -> None:
-        """
-        Provide or hide python3, python3.12 and uv as a ``ROUTES`` entry says.
+    # --- Private methods ---
 
-        :param dict route: A ``ROUTES`` entry
-        :param dict executables: Executable for "target", "newer" and "real" in ``ROUTES``
-        """
-        for name, kind in route.items():
-            if kind is None:
-                self.hide(name)
-            else:
-                self.provide(name, executables[kind])
-
-    def script(self, name: str, body: str) -> None:
+    def _script(self, name: str, body: str) -> None:
         """
         Make ``name`` a shell script.
 
@@ -200,6 +224,68 @@ class HostTools:
         wrapper.chmod(0o755)
 
 
+class Wheelhouse:
+    """
+    A directory of wheels the test makes, for pip to install from instead of PyPI.
+
+    :param Path directory: Directory for the wheels; created if missing
+    """
+
+    def __init__(self, directory: Path):
+        self._directory = directory
+        self._directory.mkdir(parents=True, exist_ok=True)
+
+    # --- Public methods ---
+
+    def add(self, name: str, tag: str, version: str = "1.0") -> None:
+        """
+        Make a wheel of a one-module distribution.
+
+        :param str name: Distribution and module name: lowercase letters, digits and underscores
+        :param str tag: Wheel tag; the platform part may be a compressed set, such as
+            ``cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64``
+        :param str version: Distribution version
+        """
+        python_tag, abi_tag, platform_tags = tag.split("-")
+        dist_info = f"{name}-{version}.dist-info"
+        wheel_metadata = [
+            "Wheel-Version: 1.0",
+            "Generator: tests/test_target_python.py",
+            f"Root-Is-Purelib: {'true' if platform_tags == 'any' else 'false'}",
+        ] + [f"Tag: {python_tag}-{abi_tag}-{p}" for p in platform_tags.split(".")]
+        files = {
+            f"{name}/__init__.py": f"WHEEL_TAG = {tag!r}\n",
+            f"{dist_info}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
+            f"{dist_info}/WHEEL": "\n".join(wheel_metadata) + "\n",
+        }
+        record = []
+        for path, content in files.items():
+            digest = hashlib.sha256(content.encode()).digest()
+            encoded = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+            record.append(f"{path},sha256={encoded},{len(content.encode())}")
+        record.append(f"{dist_info}/RECORD,,")
+        files[f"{dist_info}/RECORD"] = "\n".join(record) + "\n"
+
+        with zipfile.ZipFile(
+            self._directory / f"{name}-{version}-{tag}.whl", "w"
+        ) as wheel:
+            for path, content in files.items():
+                wheel.writestr(path, content)
+
+    def requirements(self, path: Path, requirements: List[str]) -> Path:
+        """
+        Write a requirements file that installs from this wheelhouse only.
+
+        :param Path path: Requirements file to write
+        :param list requirements: Requirement lines
+        :return: ``path``
+        :rtype: Path
+        """
+        lines = ["--no-index", f"--find-links {self._directory}"] + requirements
+        path.write_text("\n".join(lines) + "\n")
+        return path
+
+
 class PackageBuild:
     """
     One run of ``scripts/package.sh``, with the arguments the module's ``null_resource`` passes.
@@ -207,13 +293,21 @@ class PackageBuild:
     :param Path work_dir: Directory for the build directory and the zip
     :param Path source_dir: Lambda source directory
     :param Path requirements_file: Requirements file to install
+    :param str runtime: Lambda runtime to package for
     """
 
-    def __init__(self, work_dir: Path, source_dir: Path, requirements_file: Path):
+    def __init__(
+        self,
+        work_dir: Path,
+        source_dir: Path,
+        requirements_file: Path,
+        runtime: str = TARGET_RUNTIME,
+    ):
         self._build_dir = work_dir / "build"
         self._zip_path = work_dir / "package.zip"
         self._source_dir = source_dir
         self._requirements_file = requirements_file
+        self._runtime = runtime
 
     # --- Public properties ---
 
@@ -249,7 +343,7 @@ class PackageBuild:
         self, path: str, architecture: str = "x86_64"
     ) -> subprocess.CompletedProcess:
         """
-        Run package.sh for the python3.12 runtime.
+        Run package.sh.
 
         :param str path: PATH package.sh runs with
         :param str architecture: Lambda architecture, x86_64 or arm64
@@ -264,7 +358,7 @@ class PackageBuild:
                 str(self._build_dir),
                 str(self._zip_path),
                 architecture,
-                TARGET_RUNTIME,
+                self._runtime,
             ],
             env={**os.environ, "PATH": path},
             capture_output=True,
@@ -295,95 +389,102 @@ def fixture_newer_python() -> Interpreter:
     return interpreter
 
 
-@pytest.fixture(name="uv", scope="session")
-def fixture_uv() -> str:
+@pytest.fixture(name="virtualenvs", scope="session")
+def fixture_virtualenvs(tmp_path_factory: pytest.TempPathFactory) -> Virtualenvs:
     """
-    The uv on PATH; ``make bootstrap`` installs it from tests/requirements.txt.
+    The interpreters in ``VIRTUALENVS``, made with the uv on PATH; ``make bootstrap`` installs it.
 
-    :return: Path to uv
-    :rtype: str
+    :param tmp_path_factory: Pytest's session temporary directory factory
+    :return: Virtualenvs, made when a test first asks for one
+    :rtype: Virtualenvs
     :raise FileNotFoundError: If uv isn't on PATH
     """
-    executable = shutil.which("uv")
-    if executable is None:
+    uv = shutil.which("uv")
+    if uv is None:
         raise FileNotFoundError(
             "uv isn't on PATH: run make bootstrap, which installs it from tests/requirements.txt"
         )
-    return executable
+    return Virtualenvs(uv, tmp_path_factory.mktemp("venvs"))
 
 
-@pytest.fixture(name="target_python", scope="session")
-def fixture_target_python(uv: str, tmp_path_factory: pytest.TempPathFactory) -> str:
+@pytest.fixture(name="interpreters")
+def fixture_interpreters(
+    newer_python: Interpreter, virtualenvs: Virtualenvs
+) -> Dict[str, Any]:
     """
-    A Python 3.12 with pip.
-
-    :param str uv: Path to uv
-    :param tmp_path_factory: Pytest's session temporary directory factory
-    :return: Path to the interpreter
-    :rtype: str
-    """
-    directory = tmp_path_factory.mktemp("venvs") / "python3.12-with-pip"
-    return Interpreter.virtualenv(uv, directory, with_pip=True).executable
-
-
-@pytest.fixture(name="target_python_without_pip", scope="session")
-def fixture_target_python_without_pip(
-    uv: str, tmp_path_factory: pytest.TempPathFactory
-) -> str:
-    """
-    A Python 3.12 without pip.
-
-    :param str uv: Path to uv
-    :param tmp_path_factory: Pytest's session temporary directory factory
-    :return: Path to the interpreter
-    :rtype: str
-    """
-    directory = tmp_path_factory.mktemp("venvs") / "python3.12-without-pip"
-    return Interpreter.virtualenv(uv, directory, with_pip=False).executable
-
-
-@pytest.fixture(name="route_executables")
-def fixture_route_executables(
-    newer_python: Interpreter, target_python: str, uv: str
-) -> Dict[str, str]:
-    """
-    The executables ``ROUTES`` refers to.
+    Interpreters by the names tests use: "newer", or a key of ``VIRTUALENVS``.
 
     :param Interpreter newer_python: Python newer than the target
-    :param str target_python: Python 3.12 with pip
-    :param str uv: Path to uv
-    :return: Executable for "target", "newer" and "real"
+    :param Virtualenvs virtualenvs: Virtualenvs the tests make
+    :return: A mapping that makes a virtualenv when a test first looks it up
     :rtype: dict
     """
-    return {"target": target_python, "newer": newer_python.executable, "real": uv}
+
+    class _Interpreters(dict):
+        def __missing__(self, name: str) -> Interpreter:
+            return virtualenvs.get(name)
+
+    return _Interpreters(newer=newer_python)
+
+
+def host_tools(
+    directory: Path,
+    interpreters: Dict[str, Any],
+    runtime: str,
+    python3: Optional[str],
+    target_python: Optional[str],
+) -> HostTools:
+    """
+    Wrapper scripts for ``python3`` and ``python<version>`` of ``runtime``.
+
+    :param Path directory: Directory for the wrappers
+    :param dict interpreters: The ``interpreters`` fixture
+    :param str runtime: Lambda runtime, such as python3.12
+    :param str python3: Name of the interpreter ``python3`` runs, or None to hide it
+    :param str target_python: Name of the interpreter ``python<version>`` runs, or None to hide it
+    :return: The wrappers
+    :rtype: HostTools
+    """
+    tools = HostTools(directory)
+    for command, name in (("python3", python3), (runtime, target_python)):
+        tools.provide(command, None if name is None else interpreters[name].executable)
+    return tools
 
 
 class TestTargetPython:
     """Dependencies are installed for python_version, whichever Python runs terraform apply (issue #43)."""
 
-    @pytest.mark.parametrize("route", list(ROUTES), ids=list(ROUTES))
+    @pytest.mark.parametrize(
+        "python3, python312, pip_python",
+        [("cpython3.12", None, "python3"), ("newer", "cpython3.12", "python3.12")],
+        ids=["python3", "python3.12"],
+    )
     def test_package_has_target_dependencies(
         self,
-        route: str,
-        route_executables: Dict[str, str],
+        python3: str,
+        python312: Optional[str],
+        pip_python: str,
+        interpreters: Dict[str, Any],
         fixtures_dir: Path,
         tmp_path: Path,
     ) -> None:
         """
-        Test that the python3.12 package has typing-extensions, whichever tool builds it.
+        Test that the python3.12 package has typing-extensions, whichever interpreter runs pip.
 
-        - python3: python3 is Python 3.12, as on a host that built correct packages before the fix;
+        - python3: python3 is CPython 3.12, as on a host that built correct packages before the fix;
           package.sh runs the same pip command as before.
-        - python3.12: python3 is newer, and python3.12 with pip is on PATH.
-        - uv: python3 is newer, there is no python3.12, and uv resolves for Python 3.12.
+        - python3.12: python3 is newer, and python3.12 is CPython 3.12 with pip.
 
-        :param str route: Key of ``ROUTES``
-        :param dict route_executables: Executables for the route's tools
+        :param str python3: Interpreter python3 runs
+        :param str python312: Interpreter python3.12 runs, or None to hide it
+        :param str pip_python: The command package.sh must run pip under
+        :param dict interpreters: Interpreters by name
         :param Path fixtures_dir: Path to Lambda fixtures
         :param Path tmp_path: Per-test temporary directory
         """
-        tools = HostTools(tmp_path / "bin")
-        tools.provide_route(ROUTES[route], route_executables)
+        tools = host_tools(
+            tmp_path / "bin", interpreters, TARGET_RUNTIME, python3, python312
+        )
         source_dir = fixtures_dir / "lambda_with_marker_deps"
         build = PackageBuild(tmp_path, source_dir, source_dir / "requirements.txt")
 
@@ -394,113 +495,271 @@ class TestTargetPython:
         assert (
             "typing_extensions.py" in build.names
         ), "no typing-extensions in the package"
-        assert ROUTE_LOG_LINES[route] in result.stdout, result.stdout
+        assert (
+            f"Installing with {pip_python} -m pip (CPython 3.12)" in result.stdout
+        ), result.stdout
 
     @pytest.mark.parametrize(
-        "python312, uv_version",
-        [(None, None), ("without-pip", None), (None, "0.5.0")],
-        ids=["nothing", "python3.12-without-pip", "uv-0.5"],
+        "runtime, python3, target_python, pip_python",
+        [
+            ("python3.12", "newer", "cpython3.12", "python3.12"),
+            ("python3.13", "cpython3.12", "cpython3.13", "python3.13"),
+            ("python3.12", "cpython3.12", None, "python3"),
+        ],
+        ids=["3.12-under-newer", "3.13-under-3.12", "3.12-under-3.12"],
     )
-    def test_package_fails_without_target_installer(
+    def test_markers_follow_target_python(
         self,
-        python312: Optional[str],
-        uv_version: Optional[str],
-        newer_python: Interpreter,
-        target_python_without_pip: str,
+        runtime: str,
+        python3: str,
+        target_python: Optional[str],
+        pip_python: str,
+        interpreters: Dict[str, Any],
         fixtures_dir: Path,
         tmp_path: Path,
     ) -> None:
         """
-        Test that a host with only a newer python3 fails the build, with what it needs, and writes no zip.
+        Test that version markers, down to the patch version, are evaluated for the target Python.
 
-        :param str python312: None to hide python3.12, "without-pip" for a Python 3.12 without pip
-        :param str uv_version: None to hide uv, or the version a fake uv reports
-        :param Interpreter newer_python: Python newer than the target
-        :param str target_python_without_pip: Python 3.12 without pip
+        Each requirement's marker compares the version with the target interpreter's, by minor
+        version (``python_version``) and by patch version (``python_full_version``): the package has
+        the requirements whose marker matches and none of the others. The python3 the build runs
+        with is newer than the target, older than the target, or the target itself.
+
+        :param str runtime: Lambda runtime to package for
+        :param str python3: Interpreter python3 runs
+        :param str target_python: Interpreter python<version> runs, or None to hide it
+        :param str pip_python: The command package.sh must run pip under
+        :param dict interpreters: Interpreters by name
         :param Path fixtures_dir: Path to Lambda fixtures
         :param Path tmp_path: Per-test temporary directory
         """
-        tools = HostTools(tmp_path / "bin")
-        tools.provide("python3", newer_python.executable)
-        if python312 is None:
-            tools.hide("python3.12")
+        tools = host_tools(
+            tmp_path / "bin", interpreters, runtime, python3, target_python
+        )
+        target = interpreters[target_python or python3]
+        minor_version = "%d.%d" % target.version
+        assert f"python{minor_version}" == runtime
+        full_version = target.full_version
+        wheelhouse = Wheelhouse(tmp_path / "wheelhouse")
+        names = [
+            "for_target_minor",
+            "for_other_minor",
+            "for_target_patch",
+            "for_other_patch",
+        ]
+        for name in names:
+            wheelhouse.add(name, "py3-none-any")
+        requirements = wheelhouse.requirements(
+            tmp_path / "requirements.txt",
+            [
+                f'for_target_minor; python_version == "{minor_version}"',
+                f'for_other_minor; python_version != "{minor_version}"',
+                f'for_target_patch; python_full_version == "{full_version}"',
+                f'for_other_patch; python_full_version != "{full_version}"',
+            ],
+        )
+        build = PackageBuild(
+            tmp_path, fixtures_dir / "simple_lambda", requirements, runtime
+        )
+
+        result = build.run(tools.path)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        packaged = {name for name in names if f"{name}/__init__.py" in build.names}
+        assert packaged == {
+            "for_target_minor",
+            "for_target_patch",
+        }, f"target is Python {full_version}"
+        assert (
+            f"Installing with {pip_python} -m pip (CPython {minor_version})"
+            in result.stdout
+        ), result.stdout
+
+    @pytest.mark.parametrize("architecture", ["x86_64", "arm64"], ids=["x86", "arm64"])
+    @pytest.mark.parametrize(
+        "platforms, expected",
+        [
+            (["manylinux_2_28_{arch}"], "manylinux_2_28_{arch}"),
+            (
+                ["manylinux_2_17_{arch}.manylinux2014_{arch}"],
+                "manylinux_2_17_{arch}.manylinux2014_{arch}",
+            ),
+            (
+                ["manylinux_2_28_{arch}", "manylinux_2_17_{arch}.manylinux2014_{arch}"],
+                "manylinux_2_28_{arch}",
+            ),
+            (
+                ["manylinux_2_27_{arch}", "manylinux_2_17_{arch}.manylinux2014_{arch}"],
+                "manylinux_2_17_{arch}.manylinux2014_{arch}",
+            ),
+            (["linux_{arch}"], None),
+            (["manylinux_2_31_{arch}"], None),
+        ],
+        ids=["2_28", "2_17", "2_28-over-2_17", "2_17-over-2_27", "linux", "2_31"],
+    )
+    @pytest.mark.parametrize(
+        "python3, python312",
+        [("cpython3.12", None), ("newer", "cpython3.12")],
+        ids=["python3", "python3.12"],
+    )
+    def test_wheel_ladder(
+        self,
+        python3: str,
+        python312: Optional[str],
+        platforms: List[str],
+        expected: Optional[str],
+        architecture: str,
+        interpreters: Dict[str, Any],
+        fixtures_dir: Path,
+        tmp_path: Path,
+    ) -> None:
+        """
+        Test that package.sh installs only wheels on the manylinux ladder, preferring 2_28 to 2_17.
+
+        The ladder is manylinux_2_28, then manylinux_2_17 (manylinux2014): wheels for the Lambda
+        runtime's glibc whose tags package.sh names. A plain ``linux_<arch>`` wheel promises no glibc
+        compatibility, and a ``manylinux_2_31`` one needs a newer glibc than the ladder's floors, so a
+        release with only those fails the build. A ``manylinux_2_27`` wheel isn't on the ladder either:
+        with a 2_17 one beside it, the 2_17 one is installed. pip runs under python3 or python3.12:
+        the ladder is the same.
+
+        :param str python3: Interpreter python3 runs
+        :param str python312: Interpreter python3.12 runs, or None to hide it
+        :param list platforms: Platform tags of the wheels the release has, ``{arch}`` for the architecture
+        :param str expected: Platform tag of the wheel to install, or None for a failed build
+        :param str architecture: Lambda architecture
+        :param dict interpreters: Interpreters by name
+        :param Path fixtures_dir: Path to Lambda fixtures
+        :param Path tmp_path: Per-test temporary directory
+        """
+        arch = "aarch64" if architecture == "arm64" else architecture
+        tools = host_tools(
+            tmp_path / "bin", interpreters, TARGET_RUNTIME, python3, python312
+        )
+        wheelhouse = Wheelhouse(tmp_path / "wheelhouse")
+        for platform_tags in platforms:
+            wheelhouse.add("native", f"cp312-cp312-{platform_tags.format(arch=arch)}")
+        requirements = wheelhouse.requirements(
+            tmp_path / "requirements.txt", ["native==1.0"]
+        )
+        build = PackageBuild(tmp_path, fixtures_dir / "simple_lambda", requirements)
+
+        result = build.run(tools.path, architecture)
+
+        if expected is None:
+            assert result.returncode != 0, result.stdout
+            assert not build.zip_path.exists()
         else:
-            tools.provide("python3.12", target_python_without_pip)
-        if uv_version is None:
-            tools.hide("uv")
-        else:
-            tools.script("uv", f'echo "uv {uv_version} (fake)"')
-        source_dir = fixtures_dir / "lambda_with_marker_deps"
-        build = PackageBuild(tmp_path, source_dir, source_dir / "requirements.txt")
+            assert result.returncode == 0, result.stdout + result.stderr
+            expected_tags = sorted(
+                f"cp312-cp312-{p}" for p in expected.format(arch=arch).split(".")
+            )
+            assert build.wheels == {"native-1.0.dist-info": expected_tags}
+
+    @pytest.mark.parametrize(
+        "runtime, python3, target_python, expected_python3, expected_target_python",
+        [
+            ("python3.12", "newer", None, None, "not found"),
+            (
+                "python3.12",
+                "newer",
+                "cpython3.12-without-pip",
+                None,
+                "CPython 3.12 without pip",
+            ),
+            ("python3.12", "newer", "pypy3.12", None, "PyPy 3.12 with pip"),
+            (
+                "python3.13",
+                "cpython3.12",
+                "cpython3.13t",
+                "CPython 3.12 with pip",
+                "free-threaded CPython 3.13 with pip",
+            ),
+            (
+                "python3.13",
+                "cpython3.13t",
+                None,
+                "free-threaded CPython 3.13 with pip",
+                "not found",
+            ),
+        ],
+        ids=[
+            "python3.12-missing",
+            "python3.12-without-pip",
+            "python3.12-is-pypy",
+            "python3.13-is-free-threaded",
+            "python3-is-free-threaded",
+        ],
+    )
+    def test_package_fails_without_target_python(
+        self,
+        runtime: str,
+        python3: str,
+        target_python: Optional[str],
+        expected_python3: Optional[str],
+        expected_target_python: str,
+        interpreters: Dict[str, Any],
+        newer_python: Interpreter,
+        fixtures_dir: Path,
+        tmp_path: Path,
+    ) -> None:
+        """
+        Test that a host without a standard CPython of the target version, with pip, fails the build.
+
+        The build fails before pip runs, with what the host has and what it needs, and writes no zip.
+        The requirements are pure-Python wheels that every one of these hosts can install, so only
+        that check fails the build. Without it, each host builds a package that may not be the
+        runtime's: uv, on PATH in every case, resolves for Python 3.12.0; PyPy evaluates
+        ``implementation_name == "cpython"`` as false; and free-threaded CPython selects ``cp313t``
+        wheels.
+
+        :param str runtime: Lambda runtime to package for
+        :param str python3: Interpreter python3 runs
+        :param str target_python: Interpreter python<version> runs, or None to hide it
+        :param str expected_python3: How the error describes python3; None for the newer Python
+        :param str expected_target_python: How the error describes python<version>
+        :param dict interpreters: Interpreters by name
+        :param Interpreter newer_python: Python newer than the target
+        :param Path fixtures_dir: Path to Lambda fixtures
+        :param Path tmp_path: Per-test temporary directory
+        """
+        tools = host_tools(
+            tmp_path / "bin", interpreters, runtime, python3, target_python
+        )
+        assert shutil.which("uv", path=tools.path), "uv isn't on PATH"
+        wheelhouse = Wheelhouse(tmp_path / "wheelhouse")
+        wheelhouse.add("for_cpython", "py3-none-any")
+        wheelhouse.add("for_any", "py3-none-any")
+        requirements = wheelhouse.requirements(
+            tmp_path / "requirements.txt",
+            ['for_cpython; implementation_name == "cpython"', "for_any"],
+        )
+        build = PackageBuild(
+            tmp_path, fixtures_dir / "simple_lambda", requirements, runtime
+        )
 
         result = build.run(tools.path)
 
         assert result.returncode != 0, result.stdout
         assert (
-            "Cannot install the dependencies for the python3.12 runtime"
+            f"Cannot install the dependencies for the {runtime} runtime"
             in result.stderr
         ), result.stderr
-        major, minor = newer_python.version
-        newer_version = f"{major}.{minor}"
-        assert f"  - python3: Python {newer_version} with pip" in result.stderr
-        expected_python312 = (
-            "not found" if python312 is None else "Python 3.12 without pip"
-        )
-        assert f"  - python3.12: {expected_python312}" in result.stderr
+        if expected_python3 is None:
+            expected_python3 = "CPython %d.%d with pip" % newer_python.version
+        assert f"  - python3: {expected_python3}\n" in result.stderr, result.stderr
         assert (
-            f"  - uv: {uv_version or 'not found'} (needs 0.6 or newer)" in result.stderr
-        )
+            f"  - {runtime}: {expected_target_python}\n" in result.stderr
+        ), result.stderr
+        assert f"  - uv python install {runtime[len('python'):]}, " in result.stderr
         assert not build.zip_path.exists()
 
     @pytest.mark.parametrize("architecture", ["x86_64", "arm64"], ids=["x86", "arm64"])
-    def test_uv_selects_the_wheels_pip_selects(
-        self,
-        architecture: str,
-        route_executables: Dict[str, str],
-        fixtures_dir: Path,
-        tmp_path: Path,
-    ) -> None:
-        """
-        Test that uv installs the distributions pip installs, from wheels with the same tags.
-
-        The requirements need both ends of the manylinux ladder: cffi 2.0.0 ships manylinux_2_17
-        wheels only (issue #31), pyarrow 21 and newer manylinux_2_28 only (issue #29), and
-        PyGithub's dependencies mix them.
-
-        :param str architecture: Lambda architecture
-        :param dict route_executables: Executables for the routes' tools
-        :param Path fixtures_dir: Path to Lambda fixtures
-        :param Path tmp_path: Per-test temporary directory
-        """
-        requirements = tmp_path / "requirements.txt"
-        requirements.write_text("cffi==2.0.0\npyarrow>=21.0.0\nPyGithub==2.11.0\n")
-        builds = {}
-        results = {}
-        for route in ("python3", "uv"):
-            tools = HostTools(tmp_path / route / "bin")
-            tools.provide_route(ROUTES[route], route_executables)
-            builds[route] = PackageBuild(
-                tmp_path / route, fixtures_dir / "simple_lambda", requirements
-            )
-            results[route] = builds[route].run(tools.path, architecture)
-            assert results[route].returncode == 0, (
-                results[route].stdout + results[route].stderr
-            )
-
-        assert builds["uv"].wheels == builds["python3"].wheels
-        for route, result in results.items():
-            assert ROUTE_LOG_LINES[route] in result.stdout, result.stdout
-
-    @pytest.mark.parametrize(
-        "route, architecture",
-        [("python3.12", "x86_64"), ("uv", "x86_64"), ("uv", "arm64")],
-        ids=["python3.12-x86", "uv-x86", "uv-arm64"],
-    )
     def test_function_imports_on_target_runtime(
         self,
-        route: str,
         architecture: str,
-        route_executables: Dict[str, str],
+        interpreters: Dict[str, Any],
         test_module_dir: Path,
         fixtures_dir: Path,
         aws_region: str,
@@ -515,11 +774,11 @@ class TestTargetPython:
 
         This is issue #43 end to end. Before the fix, package.sh ran pip under python3, whatever the
         target, so the package had no typing-extensions and every invocation failed at init with
-        ``Runtime.ImportModuleError: No module named 'typing_extensions'``.
+        ``Runtime.ImportModuleError: No module named 'typing_extensions'``. python3 is newer than
+        Python 3.12, and python3.12 is CPython 3.12 with pip.
 
-        :param str route: Key of ``ROUTES``; python3 is newer than Python 3.12 in both
         :param str architecture: Lambda architecture
-        :param dict route_executables: Executables for the route's tools
+        :param dict interpreters: Interpreters by name
         :param Path test_module_dir: Temporary test module directory
         :param Path fixtures_dir: Path to Lambda fixtures
         :param str aws_region: AWS region to deploy to
@@ -529,13 +788,12 @@ class TestTargetPython:
         :param monkeypatch: Pytest monkeypatch fixture, to set PATH for terraform
         :param Path tmp_path: Per-test temporary directory
         """
-        tools = HostTools(tmp_path / "bin")
-        tools.provide_route(ROUTES[route], route_executables)
+        tools = host_tools(
+            tmp_path / "bin", interpreters, TARGET_RUNTIME, "newer", "cpython3.12"
+        )
         # terraform runs package.sh with the environment pytest_infrahouse runs terraform with: ours.
         monkeypatch.setenv("PATH", tools.path)
-        function_name = (
-            f"test-marker-deps-{route.replace('.', '')}-{architecture.replace('_', '')}"
-        )
+        function_name = f"test-marker-deps-python312-{architecture.replace('_', '')}"
 
         create_terraform_config(
             test_module_dir,
@@ -569,9 +827,10 @@ class TestTargetPython:
             assert body["pygithub_version"] == "2.11.0"
             assert body["typing_extensions_version"], body
             LOG.info(
-                "SUCCESS: %s package built with %s imports PyGithub %s with typing-extensions %s",
+                "SUCCESS: %s package built under Python %d.%d on %s imports PyGithub %s with typing-extensions %s",
                 TARGET_RUNTIME,
-                route,
+                *interpreters["newer"].version,
+                architecture,
                 body["pygithub_version"],
                 body["typing_extensions_version"],
             )
