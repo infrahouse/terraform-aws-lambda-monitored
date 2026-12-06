@@ -11,17 +11,17 @@ bastion. See [Getting Started → Prerequisites](getting-started.md#host-tools) 
 
 ### `Cannot install the dependencies for the python3.12 runtime on this host`
 
-The function has a `requirements.txt`, and the host has no way to install it for the function's Python: no
-`python3` or `python3.12` that is Python 3.12 with pip, and no uv 0.6 or newer. The message lists what it found:
+The function has a `requirements.txt`, and neither `python3` nor `python3.12` on the host is a standard
+CPython 3.12 with pip. The message lists what it found:
 
 ```
-  - python3: Python 3.13 with pip
+  - python3: CPython 3.13 with pip
   - python3.12: not found
-  - uv: not found (needs 0.6 or newer)
 ```
 
-Install one of them on that host — `pip install uv` is usually the quickest — or run `terraform apply` under the
-function's Python (`actions/setup-python` with `python-version: "3.12"`). See
+Install CPython 3.12 with pip on that host, so that `python3.12 -m pip --version` works: `uv python install 3.12`
+(uv 0.8 or newer), `actions/setup-python` with `python-version: "3.12"`, or `brew install python@3.12`. A PyPy or
+free-threaded build shows up in the list as such and doesn't count. See
 [Installing dependencies for the function's Python](getting-started.md#installing-dependencies-for-the-functions-python).
 
 ### `Runtime.ImportModuleError: No module named 'typing_extensions'`, or another dependency's dependency

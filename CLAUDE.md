@@ -28,9 +28,10 @@ All day-to-day tasks go through the Makefile (`make help` lists targets):
   `TestTargetPython` in `tests/test_target_python.py`)
 - `make test-target-python` — issue #43: builds a `python3.12` package of PyGithub 2.11.0 under a newer `python3`,
   steering what `package.sh` finds with wrapper scripts first on `PATH` (`HostTools`). Most of it runs
-  `scripts/package.sh` directly (PyPI, no AWS); one test deploys and invokes. Needs a Python >= 3.13 (the pytest
-  interpreter or one on `PATH`) and `uv` on `PATH` (`tests/requirements.txt`), which also makes the Python 3.12
-  virtualenvs the tests use
+  `scripts/package.sh` directly, from PyPI or from wheels the tests make (`Wheelhouse`), with no AWS; two tests
+  deploy and invoke. Needs a Python >= 3.13 (the pytest interpreter or one on `PATH`) and `uv` on `PATH`
+  (`tests/requirements.txt`), which makes the virtualenvs the tests use: CPython 3.12 and 3.13, free-threaded
+  3.13 and PyPy 3.12, downloading them when the host doesn't have them
 - `make test-terraform-floor` — `TestTerraformFloor` in `tests/test_terraform_floor.py`: downloads the Terraform
   release named by the `>=` bound of `required_version` in `terraform.tf` and runs `terraform init -backend=false` +
   `terraform validate` on a copy of the module (issue #36). Needs no AWS; CI runs it after `make lint`, before
@@ -113,13 +114,15 @@ The root module is flat (not split into submodules). Files are grouped by concer
   issue #31) still resolve while `manylinux_2_28`-only packages (e.g. `pyarrow>=21`, issue #29) get their newer
   wheel. An explicit `--platform` matches only that tag's set (no auto-fallback to lower floors), which is why
   the whole ladder is passed.
-- **pip runs under the function's Python, or uv runs instead** (issue #43): pip evaluates environment markers
-  (`typing-extensions; python_version < "3.13"`) against the interpreter it runs under, whatever `--python-version`
-  says. `package.sh` uses `python3 -m pip` when `python3` is the target version (the pre-#43 command, unchanged),
-  else `python${PY_VER} -m pip` from `PATH`, else `uv pip install --python-version … --python-platform
-  ${ARCH}-manylinux_2_28 --python cpython --no-python-downloads` (uv >= 0.6), else fails with what it found. It
-  probes each tool by running it, not with `command -v`, which is what lets tests hide one with a failing wrapper.
-  Host needs: `bash`, `zip`, `jq`, the AWS CLI, and (only with requirements) one of those installers.
+- **pip runs under the function's Python** (issue #43): pip evaluates environment markers
+  (`typing-extensions; python_version < "3.13"`, `implementation_name`, `python_full_version`) against the
+  interpreter it runs under, whatever `--python-version` says. `package.sh` uses `python3 -m pip` when `python3` is
+  a standard (GIL-enabled) CPython of the target version (the pre-#43 command, unchanged), else
+  `python${PY_VER} -m pip` from `PATH` when that one is, else fails with what it found. PyPy and free-threaded
+  builds are rejected. There is no uv fallback: uv's `--python-platform` also accepts plain `linux_<arch>` wheels
+  and `--python-version 3.12` means 3.12.0 for patch markers. It probes each interpreter by running it, not with
+  `command -v`, which is what lets tests hide one with a failing wrapper. Host needs: `bash`, `zip`, `jq`, the AWS
+  CLI, and (only with requirements) that CPython with pip.
 - `package_hash` is md5 of: source-files hash + requirements hash + architecture + python version + function name +
   `module_version`. Changing any of these causes a repackage and a new S3 object key.
 

@@ -78,27 +78,26 @@ The module packages and uploads the function with scripts that run on the host t
   - Ubuntu/Debian: `sudo apt-get install zip jq awscli`
   - macOS: `brew install jq awscli`
   - Amazon Linux: `sudo yum install zip jq awscli`
-- **When the function has a `requirements.txt`**, one of these, tried in this order:
-  1. `python3` with pip, when `python3` is the version of `python_version`: Python 3.12 for `python3.12`.
-  2. `python3.12` (for `python3.12`; `python3.13` for `python3.13`) with pip on `PATH`, for example from
-     `actions/setup-python`, deadsnakes, or `brew install python@3.12`.
-  3. [uv](https://docs.astral.sh/uv/) 0.6 or newer on `PATH`: `pip install uv`, `brew install uv`, or the
-     [standalone installer](https://docs.astral.sh/uv/getting-started/installation/). uv also needs a CPython
-     interpreter of any version on the host; it never downloads one during `terraform apply`. It reads its own
-     settings (`UV_INDEX_URL`, `uv.toml`), not pip's (`PIP_INDEX_URL`, `pip.conf`).
+- **When the function has a `requirements.txt`**, CPython of the function's version with pip: CPython 3.12 for
+  `python3.12`. The packaging script runs pip under `python3` when that is it, else under `python3.12` (the version
+  of `python_version`) on `PATH`. It has to be a standard CPython, the build the Lambda runtime runs: PyPy and
+  free-threaded builds (`python3.13t`) don't count. Ways to get one:
+  - `uv python install 3.12`, with [uv](https://docs.astral.sh/uv/) 0.8 or newer: it puts `python3.12` in
+    `~/.local/bin`.
+  - `actions/setup-python` with `python-version: "3.12"`, on GitHub Actions.
+  - `brew install python@3.12`.
 
   pip decides which dependencies to install by evaluating environment markers, such as
-  `typing-extensions; python_version < "3.13"`, against the Python it runs under, so it has to run under the
-  function's Python version. Packaged by pip on Python 3.13, a `python3.12` function would miss `typing-extensions`
-  and fail at import ([#43](https://github.com/infrahouse/terraform-aws-lambda-monitored/issues/43)). uv evaluates
-  markers for the Python version and platform it is given, whatever Python it runs with.
+  `typing-extensions; python_version < "3.13"` or `implementation_name == "cpython"`, against the Python it runs
+  under, so it has to run under the Python the function runs on. Packaged by pip on Python 3.13, a `python3.12`
+  function would miss `typing-extensions` and fail at import
+  ([#43](https://github.com/infrahouse/terraform-aws-lambda-monitored/issues/43)).
 
-  A function without `requirements.txt` needs none of these.
+  A function without `requirements.txt` needs no Python.
 
 When a tool is missing, `terraform apply` fails in the provisioner that needs it, before the function is updated.
-When the host can't install the dependencies for `python_version`, the packaging step fails with a message that
-lists the `python3`, `python3.12` and uv it found and what to install. It doesn't build a package with
-dependencies missing.
+When the host has no CPython of `python_version` with pip, the packaging step fails with a message that lists the
+`python3` and `python3.12` it found and what to install. It doesn't build a package with dependencies missing.
 
 ## Usage
 

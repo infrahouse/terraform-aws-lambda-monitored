@@ -11,7 +11,7 @@ The module's packaging script runs on the machine where `terraform apply` execut
 | Tool | Purpose | Install |
 |------|---------|---------|
 | `bash`, `zip` | Build the package | `apt install zip` (macOS ships both) |
-| Python of `python_version` with pip, or `uv` 0.6+ | Install `requirements.txt` for the function's Python | see below |
+| CPython of `python_version` with pip | Install `requirements.txt` for the function's Python | see below |
 | `jq` | Parse AWS CLI JSON output | `brew install jq` / `apt install jq` |
 | `terraform` | `>= 1.9, < 2.0` | <https://developer.hashicorp.com/terraform/install> |
 | `aws` CLI | Used by the S3 upload wait loop | <https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html> |
@@ -20,20 +20,21 @@ Linux/macOS only — `infrahouse-core` doesn't support Windows.
 
 #### Installing dependencies for the function's Python
 
-When the function has a `requirements.txt`, `scripts/package.sh` installs it with the first of these the host has:
+When the function has a `requirements.txt`, `scripts/package.sh` installs it with pip under the Python the
+function runs on: a standard (GIL-enabled) CPython of `python_version`, with pip. It runs
 
-1. `python3 -m pip`, when `python3` is the version of `python_version` (Python 3.12 for `python3.12`).
-2. `python3.12 -m pip` (the version of `python_version`), when that interpreter is on `PATH` with pip.
-3. `uv pip install`, when [uv](https://docs.astral.sh/uv/) 0.6 or newer is on `PATH`.
+1. `python3 -m pip`, when `python3` is that Python (CPython 3.12 for `python3.12`);
+2. `python3.12 -m pip` (the version of `python_version`), when that interpreter on `PATH` is.
 
 pip evaluates environment markers, such as `typing-extensions; python_version < "3.13"`, against the Python it
-runs under, so it must run under the function's version: pip on Python 3.13 leaves `typing-extensions` out of a
-`python3.12` package, and the function fails at import (issue #43). uv evaluates markers for the version and
-platform it is given. On a CI runner, either set up the function's Python (`actions/setup-python` with
-`python-version: "3.12"`) or `pip install uv`. uv reads its own settings (`UV_INDEX_URL`, `uv.toml`), not pip's.
+runs under, so it must run under the function's: pip on Python 3.13 leaves `typing-extensions` out of a
+`python3.12` package, and the function fails at import (issue #43). PyPy and free-threaded CPython don't count:
+they evaluate markers such as `implementation_name` and select wheels for themselves, not for the runtime. On a
+CI runner, set up the function's Python (`actions/setup-python` with `python-version: "3.12"`), or run
+`uv python install 3.12` (uv 0.8 or newer puts `python3.12` in `~/.local/bin`).
 
-If the host has none of them, the apply fails at `null_resource.lambda_package` with a message that lists what
-it found and what to install. A function without `requirements.txt` needs none of them.
+If the host has neither, the apply fails at `null_resource.lambda_package` with a message that lists what it
+found and what to install. A function without `requirements.txt` needs neither.
 
 The scripts stop with an error naming any other tool that is missing.
 
