@@ -137,6 +137,10 @@ The root module is flat (not split into submodules). Files are grouped by concer
   `KEEP_AFTER`. `TestErrorMonitoring` intentionally defaults to keeping resources so alarms can fire and be observed.
 - Parametrization covers AWS provider 5.x/6.x × arch × python version; filter with
   `TEST_SELECTOR="provider-6.x and py3.12"`.
+- `test_module_dir` pulls in the session fixture `build_host_pythons`, which puts CPython 3.12 and 3.13 with pip
+  (`LAMBDA_RUNTIMES`) first on `PATH` as `python3.12`/`python3.13`: `package.sh` needs the function's Python
+  (issue #43), and the CI runner's `python3` is 3.14. uv makes them (`virtualenvs`, downloading CPython when the
+  host has none), so every suite that applies the module needs `uv` on `PATH` (`make bootstrap`).
 
 ### Release flow
 

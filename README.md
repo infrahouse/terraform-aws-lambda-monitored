@@ -423,6 +423,7 @@ make test-simple          # Test simple Lambda deployment
 make test-deps            # Test Lambda with dependencies
 make test-monitoring      # Test error monitoring (keeps resources)
 make test-sns             # Test SNS integration
+make test-target-python   # Test packaging for the function's Python under another python3 (issue #43)
 
 # Run architecture-specific tests
 make test-x86             # Test x86_64 architecture only
@@ -434,6 +435,10 @@ make test-terraform-floor
 
 Every test target fails when pytest fails: the output is still tee'd to `pytest-<timestamp>-output.log`, and the
 target exits with pytest's status, not tee's. `make test` stops at the first suite that fails and skips the rest.
+
+The tests that deploy the module put CPython 3.12 and 3.13 with pip first on `PATH`, as the build host needs (see
+[Prerequisites](#prerequisites)). They make them with [uv](https://docs.astral.sh/uv/), which `make bootstrap`
+installs and which downloads CPython when the host doesn't have it.
 
 ### Filtering Tests
 
