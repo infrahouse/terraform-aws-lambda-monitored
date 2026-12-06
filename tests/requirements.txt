@@ -2,7 +2,7 @@
 infrahouse-core ~= 0.17
 pytest-infrahouse ~= 0.20
 yamllint ~= 1.37
-# Packages Lambdas for the target Python in tests/test_target_python.py (issue #43)
+# Makes the Python virtualenvs tests/test_target_python.py packages Lambdas with (issue #43)
 uv ~= 0.13
 
 checkov ~= 3.2
