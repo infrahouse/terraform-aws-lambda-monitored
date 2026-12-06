@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pytest
 from pytest_infrahouse import terraform_apply
 
-from tests.conftest import LOG, create_terraform_config
+from tests.conftest import LOG, Virtualenvs, create_terraform_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACKAGE_SCRIPT = REPO_ROOT / "scripts" / "package.sh"
@@ -42,6 +42,7 @@ TARGET_VERSION = (3, 12)
 PACKAGE_TIMEOUT_SECONDS = 600
 
 # Interpreters the tests make, by the name the tests use: uv's Python request and whether it has pip.
+# The virtualenvs fixture (tests/conftest.py) makes them.
 VIRTUALENVS = {
     "cpython3.12": ("cpython@3.12", True),
     "cpython3.12-without-pip": ("cpython@3.12", False),
@@ -134,40 +135,6 @@ class Interpreter:
             text=True,
             check=True,
         ).stdout.strip()
-
-
-class Virtualenvs:
-    """
-    Virtualenvs made with uv, which downloads the Python one needs when the host doesn't have it.
-
-    :param str uv: Path to uv
-    :param Path directory: Directory for the virtualenvs
-    """
-
-    def __init__(self, uv: str, directory: Path):
-        self._uv = uv
-        self._directory = directory
-        self._interpreters: Dict[str, Interpreter] = {}
-
-    # --- Public methods ---
-
-    def get(self, name: str) -> Interpreter:
-        """
-        The interpreter of a ``VIRTUALENVS`` entry, making its virtualenv the first time.
-
-        :param str name: Key of ``VIRTUALENVS``
-        :return: The virtualenv's interpreter
-        :rtype: Interpreter
-        """
-        if name not in self._interpreters:
-            request, with_pip = VIRTUALENVS[name]
-            directory = self._directory / name
-            command = [self._uv, "venv", "--python", request, str(directory)]
-            if with_pip:
-                command.insert(2, "--seed")
-            subprocess.run(command, check=True)
-            self._interpreters[name] = Interpreter(str(directory / "bin" / "python"))
-        return self._interpreters[name]
 
 
 class HostTools:
@@ -389,24 +356,6 @@ def fixture_newer_python() -> Interpreter:
     return interpreter
 
 
-@pytest.fixture(name="virtualenvs", scope="session")
-def fixture_virtualenvs(tmp_path_factory: pytest.TempPathFactory) -> Virtualenvs:
-    """
-    The interpreters in ``VIRTUALENVS``, made with the uv on PATH; ``make bootstrap`` installs it.
-
-    :param tmp_path_factory: Pytest's session temporary directory factory
-    :return: Virtualenvs, made when a test first asks for one
-    :rtype: Virtualenvs
-    :raise FileNotFoundError: If uv isn't on PATH
-    """
-    uv = shutil.which("uv")
-    if uv is None:
-        raise FileNotFoundError(
-            "uv isn't on PATH: run make bootstrap, which installs it from tests/requirements.txt"
-        )
-    return Virtualenvs(uv, tmp_path_factory.mktemp("venvs"))
-
-
 @pytest.fixture(name="interpreters")
 def fixture_interpreters(
     newer_python: Interpreter, virtualenvs: Virtualenvs
@@ -422,7 +371,7 @@ def fixture_interpreters(
 
     class _Interpreters(dict):
         def __missing__(self, name: str) -> Interpreter:
-            return virtualenvs.get(name)
+            return Interpreter(str(virtualenvs.get(*VIRTUALENVS[name])))
 
     return _Interpreters(newer=newer_python)
 

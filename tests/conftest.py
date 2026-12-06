@@ -8,8 +8,13 @@ alert strategy), and boto3 clients built on the pytest-infrahouse session.
 
 import json
 import logging
+import os
+import shlex
+import shutil
+import subprocess
 from pathlib import Path
 from textwrap import dedent
+from typing import Dict, Tuple
 
 import pytest
 from infrahouse_core.logging import setup_logging
@@ -17,6 +22,46 @@ from infrahouse_core.logging import setup_logging
 LOG = logging.getLogger(__name__)
 
 setup_logging(LOG, debug=True, debug_botocore=False)
+
+# Lambda runtimes the module supports (variables.tf). For a function with requirements.txt,
+# scripts/package.sh needs a standard CPython of the function's version with pip (issue #43).
+LAMBDA_RUNTIMES = ["python3.12", "python3.13"]
+
+
+class Virtualenvs:
+    """
+    Virtualenvs made with uv, which downloads the Python one needs when the host doesn't have it.
+
+    :param str uv: Path to uv
+    :param Path directory: Directory for the virtualenvs
+    """
+
+    def __init__(self, uv: str, directory: Path):
+        self._uv = uv
+        self._directory = directory
+        self._interpreters: Dict[Tuple[str, bool], Path] = {}
+
+    # --- Public methods ---
+
+    def get(self, python: str, with_pip: bool = True) -> Path:
+        """
+        The interpreter of a virtualenv, made the first time it is asked for.
+
+        :param str python: uv's Python request: ``cpython@3.12``, ``cpython3.13t`` (free-threaded), ``pypy@3.12``
+        :param bool with_pip: Whether the virtualenv has pip
+        :return: Path to the virtualenv's interpreter
+        :rtype: Path
+        """
+        key = (python, with_pip)
+        if key not in self._interpreters:
+            name = f"{python.replace('@', '')}-{'with' if with_pip else 'without'}-pip"
+            directory = self._directory / name
+            command = [self._uv, "venv", "--python", python, str(directory)]
+            if with_pip:
+                command.insert(2, "--seed")
+            subprocess.run(command, check=True)
+            self._interpreters[key] = directory / "bin" / "python"
+        return self._interpreters[key]
 
 
 # Pytest hooks
@@ -383,15 +428,62 @@ def fixture_alert_strategy(request):
     return request.param
 
 
+@pytest.fixture(name="virtualenvs", scope="session")
+def fixture_virtualenvs(tmp_path_factory):
+    """
+    Virtualenvs made with the uv on PATH; ``make bootstrap`` installs it from tests/requirements.txt.
+
+    :param tmp_path_factory: Pytest's session temporary directory factory
+    :return: Virtualenvs, made when a test first asks for one
+    :rtype: Virtualenvs
+    :raise FileNotFoundError: If uv isn't on PATH
+    """
+    uv = shutil.which("uv")
+    if uv is None:
+        raise FileNotFoundError(
+            "uv isn't on PATH: run make bootstrap, which installs it from tests/requirements.txt"
+        )
+    return Virtualenvs(uv, tmp_path_factory.mktemp("venvs"))
+
+
+@pytest.fixture(name="build_host_pythons", scope="session")
+def fixture_build_host_pythons(virtualenvs, tmp_path_factory):
+    """
+    Put CPython of every runtime in ``LAMBDA_RUNTIMES``, with pip, first on PATH as python3.12 and python3.13.
+
+    terraform runs scripts/package.sh with the environment pytest runs it with, and package.sh installs
+    requirements.txt with pip under a standard CPython of the function's version (issue #43). The CI
+    runner's python3 is another version, so the tests provide those interpreters as the build host must.
+
+    :param Virtualenvs virtualenvs: Virtualenvs the tests make
+    :param tmp_path_factory: Pytest's session temporary directory factory
+    :return: The directory put on PATH
+    :rtype: Path
+    """
+    bin_dir = tmp_path_factory.mktemp("build-host-bin")
+    for runtime in LAMBDA_RUNTIMES:
+        interpreter = virtualenvs.get(f"cpython@{runtime[len('python'):]}")
+        # A wrapper, not a symlink: a link outside the virtualenv runs the base interpreter, maybe without pip.
+        wrapper = bin_dir / runtime
+        wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(str(interpreter))} "$@"\n')
+        wrapper.chmod(0o755)
+    LOG.info("Build host Pythons for %s: %s", ", ".join(LAMBDA_RUNTIMES), bin_dir)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PATH", os.pathsep.join([str(bin_dir), os.environ["PATH"]]))
+        yield bin_dir
+
+
 @pytest.fixture
-def test_module_dir():
+def test_module_dir(build_host_pythons):  # pylint: disable=unused-argument
     """
     Create Terraform module directory for testing.
 
     Uses a consistent directory location to preserve Terraform state across
     test runs. This allows --keep-after to work properly by maintaining state
-    between debugging sessions.
+    between debugging sessions. Every test that applies the module uses it, so it
+    also puts the build host's Pythons on PATH (``build_host_pythons``).
 
+    :param Path build_host_pythons: Directory with python3.12 and python3.13 on PATH
     :return: Path to test module directory
     :rtype: Path
     """
