@@ -21,8 +21,9 @@ All day-to-day tasks go through the Makefile (`make help` lists targets):
 - `make bootstrap` — install Python deps from `tests/requirements.txt` (pip/setuptools pinned)
 - `make lint` — `yamllint .github/workflows` + `terraform fmt -check -recursive`
 - `make format` — `terraform fmt -recursive` + `black tests/`
-- `make test` — runs the full integration suite (`test-simple`, `test-deps`, `test-target-python`,
-  `test-monitoring`, `test-memory`, `test-sns`, `test-vpc`, `test-log-group`)
+- `make test` — runs `test-terraform-floor` first (no AWS, about a minute, so a broken floor fails fast), then the
+  full integration suite (`test-simple`, `test-deps`, `test-target-python`, `test-monitoring`, `test-memory`,
+  `test-sns`, `test-vpc`, `test-log-group`); `TEST_SUITES` in the `Makefile` is the list
 - `make test-<suite>` — run one suite (e.g. `make test-simple`); suites map to `Test*` classes in `tests/test_module.py`
   (`TestErrorMonitoring` lives in `tests/test_error_monitoring.py`, `TestLogGroup` in `tests/test_log_group.py`,
   `TestTargetPython` in `tests/test_target_python.py`)
@@ -34,10 +35,14 @@ All day-to-day tasks go through the Makefile (`make help` lists targets):
   3.13 and PyPy 3.12, downloading them when the host doesn't have them
 - `make test-terraform-floor` — `TestTerraformFloor` in `tests/test_terraform_floor.py`: downloads the Terraform
   release named by the `>=` bound of `required_version` in `terraform.tf` and runs `terraform init -backend=false` +
-  `terraform validate` on a copy of the module (issue #36). Needs no AWS; CI runs it after `make lint`, before
-  `make test`. When raising the floor, change only `terraform.tf`: the test reads it from there.
+  `terraform validate` on a copy of the module (issue #36). Needs no AWS; `make test` runs it before the integration
+  suites. When raising the floor, change only `terraform.tf`: the test reads it from there.
 - `make release-{patch,minor,major}` — bumps version via `.bumpversion.cfg`, edits `CHANGELOG.md`, commits, tags;
   requires being on `main`
+
+CI is infrahouse/workflows' shared module CI, which `.github/workflows/terraform-CI.yml` calls with no inputs:
+`make bootstrap`, `make lint`, then `make test`, on Python 3.13 and Terraform `latest`, as the
+`lambda-monitored-tester` role. Anything else CI must run belongs in one of those targets, not in the workflow.
 
 ### Running a single test
 
@@ -139,8 +144,8 @@ The root module is flat (not split into submodules). Files are grouped by concer
   `TEST_SELECTOR="provider-6.x and py3.12"`.
 - `test_module_dir` pulls in the session fixture `build_host_pythons`, which puts CPython 3.12 and 3.13 with pip
   (`LAMBDA_RUNTIMES`) first on `PATH` as `python3.12`/`python3.13`: `package.sh` needs the function's Python
-  (issue #43), and the CI runner's `python3` is 3.14. uv makes them (`virtualenvs`, downloading CPython when the
-  host has none), so every suite that applies the module needs `uv` on `PATH` (`make bootstrap`).
+  (issue #43), and `python3` on `PATH` may be another (CI's is 3.13). uv makes them (`virtualenvs`, downloading
+  CPython when the host has none), so every suite that applies the module needs `uv` on `PATH` (`make bootstrap`).
 
 ### Release flow
 
