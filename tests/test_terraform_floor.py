@@ -5,8 +5,8 @@ Terraform version floor test for terraform-aws-lambda-monitored (issue #36).
 newer versions, so callers on old versions passed the version check and then failed on configuration
 errors. These tests read the floor, the ``>=`` bound of ``required_version``, from ``terraform.tf``,
 download that Terraform release, and run ``terraform init -backend=false`` and ``terraform validate``
-on a copy of the module. They need no AWS access, so CI runs them (``make test-terraform-floor``)
-before the integration tests.
+on a copy of the module. They need no AWS access, so ``make test`` runs them
+(``make test-terraform-floor``) first, before the integration tests.
 """
 
 import hashlib
