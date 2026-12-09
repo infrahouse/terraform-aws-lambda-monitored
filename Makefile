@@ -43,8 +43,13 @@ install-hooks:  ## Install repo hooks
 	@test -L .git/hooks/pre-commit || ln -fs ../../hooks/pre-commit .git/hooks/pre-commit
 	@chmod +x .git/hooks/pre-commit
 
+# What `make test` runs, in order. The Terraform floor test goes first: it needs no AWS and takes about a minute, so a
+# broken floor fails before the integration tests start (issue #36). CI runs `make lint`, then `make test`.
+TEST_SUITES := test-terraform-floor test-simple test-deps test-target-python test-monitoring test-memory test-sns \
+	test-vpc test-log-group
+
 .PHONY: test
-test: test-simple test-deps test-target-python test-monitoring test-memory test-sns test-vpc test-log-group ## Run all tests (use TEST_SELECTOR to filter, KEEP_AFTER=1 to preserve resources)
+test: $(TEST_SUITES)  ## Run the floor test, then all integration tests (TEST_SELECTOR filters, KEEP_AFTER=1 keeps)
 	@echo "All tests are done"
 
 .PHONY: test-simple

@@ -213,8 +213,8 @@ destroys even with `--keep-after`. The `memory-alarm-no-wait` case turns on Lamb
 
 ### TestTerraformFloor
 
-Lives in `test_terraform_floor.py`; `make test-terraform-floor` runs it, and CI runs that before the integration
-tests (issue #36). It needs no AWS access.
+Lives in `test_terraform_floor.py`; `make test-terraform-floor` runs it, and `make test` runs that first, before the
+integration tests (issue #36). It needs no AWS access.
 
 **test_module_validates_at_floor**: Reads the floor, the `>=` bound of `required_version` in `terraform.tf`, pads it
 to a full version (`1.9` → `1.9.0`), downloads that Terraform release from releases.hashicorp.com and checks it

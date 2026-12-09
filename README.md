@@ -415,7 +415,7 @@ This module includes a comprehensive test suite using pytest. The Makefile provi
 The module provides several test targets:
 
 ```bash
-# Run all tests
+# Run all tests: the Terraform floor test first (needs no AWS), then the integration tests, as CI does
 make test
 
 # Run specific test suites
